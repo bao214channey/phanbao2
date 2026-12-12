@@ -1,26 +1,293 @@
-<!DOCTYPE html>
-<html lang="vi">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Trang Web Python Đầu Tiên</title>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            background-color: #f4f4f9;
-            text-align: center;
-            padding-top: 100px;
+import os
+import json
+import uuid
+from functools import wraps
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from authlib.integrations.flask_client import OAuth
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-hay-doi-khi-deploy")
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///notes.db"
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["UPLOAD_FOLDER"] = os.path.join("static", "uploads")
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # Giới hạn ảnh 5MB
+
+os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
+ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
+
+db = SQLAlchemy(app)
+oauth = OAuth(app)
+
+# Cấu hình Google OAuth2 (điền Client ID & Secret từ Google Cloud Console)
+google = oauth.register(
+    name="google",
+    client_id=os.environ.get("GOOGLE_CLIENT_ID", ""),
+    client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+
+# ==================== MODELS ====================
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    password_hash = db.Column(db.String(255), nullable=True)  # Null nếu đăng nhập Google
+    google_id = db.Column(db.String(200), unique=True, nullable=True)
+    notes = db.relationship("Note", backref="owner", lazy=True, cascade="all, delete-orphan")
+
+
+class Note(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    title = db.Column(db.String(200), default="")
+    content = db.Column(db.Text, default="")
+    bg_color = db.Column(db.String(50), default="#ffffff")
+    reminder = db.Column(db.String(50), default="")  # Định dạng ISO: YYYY-MM-DDTHH:MM
+    collaborators = db.Column(db.Text, default="[]")  # JSON list email
+    tasks = db.Column(db.Text, default="[]")          # JSON list {text, done}
+    image_url = db.Column(db.String(300), default="")
+    priority = db.Column(db.String(20), default="medium")  # high, medium, low
+    position = db.Column(db.Integer, default=0)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "title": self.title,
+            "content": self.content,
+            "bg_color": self.bg_color,
+            "reminder": self.reminder,
+            "collaborators": json.loads(self.collaborators or "[]"),
+            "tasks": json.loads(self.tasks or "[]"),
+            "image_url": self.image_url,
+            "priority": self.priority,
+            "position": self.position,
         }
-        h1 {
-            color: #2c3e50;
-        }
-        p {
-            color: #7f8c8d;
-        }
-    </style>
-</head>
-<body>
-    <h1>Xin chào, {{ name }}! 👋</h1>
-    <p>Trang web này được xây dựng thành công bằng Python và Flask.</p>
-</body>
-</html>
+
+
+# ==================== HELPERS ====================
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "Chưa đăng nhập"}), 401
+        return f(*args, **kwargs)
+    return decorated
+
+
+def allowed_file(filename):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+# ==================== ROUTES ====================
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+# --- AUTH API ---
+@app.route("/api/me")
+def get_me():
+    user_id = session.get("user_id")
+    if not user_id:
+        return jsonify({"authenticated": False})
+    user = db.session.get(User, user_id)
+    if not user:
+        session.clear()
+        return jsonify({"authenticated": False})
+    return jsonify({
+        "authenticated": True,
+        "user": {"id": user.id, "email": user.email, "name": user.name}
+    })
+
+
+@app.route("/api/register", methods=["POST"])
+def register():
+    data = request.get_json()
+    email = (data.get("email") or "").strip().lower()
+    name = (data.get("name") or email.split("@")[0]).strip()
+    password = data.get("password") or ""
+
+    if not email or len(password) < 4:
+        return jsonify({"error": "Email không hợp lệ hoặc mật khẩu dưới 4 ký tự"}), 400
+    if User.query.filter_by(email=email).first():
+        return jsonify({"error": "Email này đã được đăng ký"}), 409
+
+    user = User(
+        email=email,
+        name=name,
+        password_hash=generate_password_hash(password)
+    )
+    db.session.add(user)
+    db.session.commit()
+    session["user_id"] = user.id
+    return jsonify({"user": {"id": user.id, "email": user.email, "name": user.name}}), 201
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    data = request.get_json()
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+
+    user = User.query.filter_by(email=email).first()
+    if not user or not user.password_hash or not check_password_hash(user.password_hash, password):
+        return jsonify({"error": "Sai email hoặc mật khẩu"}), 401
+
+    session["user_id"] = user.id
+    return jsonify({"user": {"id": user.id, "email": user.email, "name": user.name}})
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify({"message": "Đã đăng xuất"})
+
+
+# --- GOOGLE OAUTH ---
+@app.route("/login/google")
+def login_google():
+    if not os.environ.get("GOOGLE_CLIENT_ID"):
+        return (
+            "<h3>Chưa cấu hình GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET!</h3>"
+            "<p>Hãy thiết lập biến môi trường và thử lại. <a href='/'>Quay lại</a></p>",
+            400,
+        )
+    redirect_uri = url_for("auth_google_callback", _external=True)
+    return google.authorize_redirect(redirect_uri)
+
+
+@app.route("/auth/google/callback")
+def auth_google_callback():
+    token = google.authorize_access_token()
+    user_info = token.get("userinfo")
+    if not user_info:
+        return redirect("/")
+
+    email = user_info["email"].lower()
+    google_id = user_info["sub"]
+    name = user_info.get("name", email.split("@")[0])
+
+    user = User.query.filter((User.google_id == google_id) | (User.email == email)).first()
+    if not user:
+        user = User(email=email, name=name, google_id=google_id)
+        db.session.add(user)
+    else:
+        user.google_id = google_id
+    db.session.commit()
+
+    session["user_id"] = user.id
+    return redirect("/")
+
+
+# --- NOTES API ---
+@app.route("/api/notes", methods=["GET"])
+@login_required
+def get_notes():
+    user = db.session.get(User, session["user_id"])
+    # Lấy ghi chú của mình HOẶC ghi chú mà mình được thêm làm cộng tác viên
+    all_notes = Note.query.order_by(Note.position.asc(), Note.id.desc()).all()
+    visible_notes = [
+        n.to_dict() for n in all_notes
+        if n.user_id == user.id or user.email in json.loads(n.collaborators or "[]")
+    ]
+    return jsonify(visible_notes)
+
+
+@app.route("/api/notes", methods=["POST"])
+@login_required
+def create_note():
+    data = request.get_json()
+    min_pos = db.session.query(db.func.min(Note.position)).filter_by(user_id=session["user_id"]).scalar()
+    new_pos = (min_pos - 1) if min_pos is not None else 0
+
+    note = Note(
+        user_id=session["user_id"],
+        title=data.get("title", ""),
+        content=data.get("content", ""),
+        bg_color=data.get("bg_color", "#ffffff"),
+        reminder=data.get("reminder", ""),
+        collaborators=json.dumps(data.get("collaborators", [])),
+        tasks=json.dumps(data.get("tasks", [])),
+        image_url=data.get("image_url", ""),
+        priority=data.get("priority", "medium"),
+        position=new_pos,
+    )
+    db.session.add(note)
+    db.session.commit()
+    return jsonify(note.to_dict()), 201
+
+
+@app.route("/api/notes/<int:note_id>", methods=["PUT"])
+@login_required
+def update_note(note_id):
+    note = db.session.get(Note, note_id)
+    user = db.session.get(User, session["user_id"])
+    if not note:
+        return jsonify({"error": "Không tìm thấy ghi chú"}), 404
+    if note.user_id != user.id and user.email not in json.loads(note.collaborators or "[]"):
+        return jsonify({"error": "Không có quyền chỉnh sửa"}), 403
+
+    data = request.get_json()
+    note.title = data.get("title", note.title)
+    note.content = data.get("content", note.content)
+    note.bg_color = data.get("bg_color", note.bg_color)
+    note.reminder = data.get("reminder", note.reminder)
+    if "collaborators" in data:
+        note.collaborators = json.dumps(data["collaborators"])
+    if "tasks" in data:
+        note.tasks = json.dumps(data["tasks"])
+    note.image_url = data.get("image_url", note.image_url)
+    note.priority = data.get("priority", note.priority)
+
+    db.session.commit()
+    return jsonify(note.to_dict())
+
+
+@app.route("/api/notes/<int:note_id>", methods=["DELETE"])
+@login_required
+def delete_note(note_id):
+    note = db.session.get(Note, note_id)
+    if not note or note.user_id != session["user_id"]:
+        return jsonify({"error": "Không có quyền xóa hoặc không tồn tại"}), 404
+    db.session.delete(note)
+    db.session.commit()
+    return jsonify({"message": "Đã xóa"})
+
+
+@app.route("/api/notes/reorder", methods=["POST"])
+@login_required
+def reorder_notes():
+    """Cập nhật thứ tự vị trí sau khi kéo thả"""
+    ordered_ids = request.get_json().get("ordered_ids", [])
+    for idx, note_id in enumerate(ordered_ids):
+        note = db.session.get(Note, int(note_id))
+        if note and note.user_id == session["user_id"]:
+            note.position = idx
+    db.session.commit()
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/upload", methods=["POST"])
+@login_required
+def upload_image():
+    if "image" not in request.files:
+        return jsonify({"error": "Chưa chọn file"}), 400
+    file = request.files["image"]
+    if file.filename == "" or not allowed_file(file.filename):
+        return jsonify({"error": "Định dạng ảnh không hợp lệ"}), 400
+
+    filename = f"{uuid.uuid4().hex}_{secure_filename(file.filename)}"
+    save_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    file.save(save_path)
+    return jsonify({"url": f"/static/uploads/{filename}"})
+
+
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()
+    app.run(debug=True, port=5000)
